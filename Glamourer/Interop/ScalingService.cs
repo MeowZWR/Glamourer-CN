@@ -29,11 +29,11 @@ public sealed unsafe class ScalingService : IDisposable, IRequiredService
         _actors = actors;
         _humans = humans;
         _hooks  = hooks;
-        _setupMountHook = _hooks.CreateHook<SetupMount>("SetupMount", (nint)MountContainer.MemberFunctionPointers.SetupMount, SetupMountDetour, true)!;
-        _calculateHeightHook = _hooks.CreateHook<CalculateHeight>("CalculateHeight", (nint)ModelContainer.MemberFunctionPointers.CalculateHeight, CalculateHeightDetour, true)!;
-        _placeMinionHook = _hooks.CreateHook<PlaceMinion>("PlaceMinion", (nint)Companion.MemberFunctionPointers.PlaceCompanion, PlaceMinionDetour, true)!;
+        _setupMountHook = OptionalHooks.Address<SetupMount>(_hooks, "SetupMount", static () => (nint)MountContainer.MemberFunctionPointers.SetupMount, SetupMountDetour);
+        _calculateHeightHook = OptionalHooks.Address<CalculateHeight>(_hooks, "CalculateHeight", static () => (nint)ModelContainer.MemberFunctionPointers.CalculateHeight, CalculateHeightDetour);
+        _placeMinionHook = OptionalHooks.Address<PlaceMinion>(_hooks, "PlaceMinion", static () => (nint)Companion.MemberFunctionPointers.PlaceCompanion, PlaceMinionDetour);
         _updateOrnamentHook = _hooks.CreateHook<UpdateOrnament>("UpdTateOrnament", Sigs.UpdateOrnament, UpdateOrnamentDetour, true)!;
-        _applyModelScaleHook = _hooks.CreateHook<ApplyModelScale>("ApplyModelScale", ApplyModelScaleSig, ApplyModelScaleDetour, true)!;
+        _applyModelScaleHook = OptionalHooks.Signature<ApplyModelScale>(_hooks, "ApplyModelScale", ApplyModelScaleSig, ApplyModelScaleDetour);
     }
 
     public void Dispose()

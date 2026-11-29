@@ -2,6 +2,7 @@ using Dalamud.Hooking;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
+using Glamourer.Interop;
 using Glamourer.Interop.Penumbra;
 using Luna;
 using Lumina.Excel.Sheets;
@@ -78,7 +79,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         _clientState = clientState;
         _framework   = framework;
         _hooks       = hooks;
-        _rideBgmHook = hooks.CreateHook<SetRideBgm>("MountReplacementRideBgm", SetRideBgmSig, SetRideBgmDetour, true)!;
+        _rideBgmHook = OptionalHooks.Signature<SetRideBgm>(_hooks, "MountReplacementRideBgm", SetRideBgmSig, SetRideBgmDetour);
         _papLoadTable        = PapLoadTable.Read(gameData.GetFile("chara/xls/animation/papLoadTable.plt")?.Data);
         _addTemporaryMod     = new AddTemporaryMod(pluginInterface);
         _removeTemporaryMod  = new RemoveTemporaryMod(pluginInterface);

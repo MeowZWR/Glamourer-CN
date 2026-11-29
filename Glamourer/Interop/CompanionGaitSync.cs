@@ -45,7 +45,7 @@ public sealed unsafe class CompanionGaitSync : IDisposable, IRequiredService
         _humans         = humans;
         _clientState    = clientState;
         _hooks          = hooks;
-        _updateBaseHook = hooks.CreateHook<UpdateBaseDelegate>(HookName, UpdateBaseSig, UpdateBaseDetour, true)!;
+        _updateBaseHook = OptionalHooks.Signature<UpdateBaseDelegate>(_hooks, HookName, UpdateBaseSig, UpdateBaseDetour);
     }
 
     public void Dispose()
