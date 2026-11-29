@@ -15,47 +15,44 @@ namespace Glamourer.Interop;
 
 public sealed unsafe class ScalingService : IDisposable, IRequiredService
 {
-    private const string ApplyModelScaleSig =
-        "48 89 5C 24 08 57 48 83 EC 30 48 8B 41 08 41 0F B6 F8 0F 29 74 24 20 48 8B D9 F3 0F 10 B0 A8 01 00 00";
+    private readonly HookManager     _hooks;
+    private readonly ActorManager    _actors;
+    private readonly StateManager    _state;
+    private readonly HumanModelList  _humans;
+    private readonly EnableDrawEvent _enableDraw;
 
-    private readonly HookManager    _hooks;
-    private readonly ActorManager   _actors;
-    private readonly StateManager   _state;
-    private readonly HumanModelList _humans;
-
-    public ScalingService(StateManager state, ActorManager actors, HumanModelList humans, HookManager hooks)
+    public ScalingService(StateManager state, ActorManager actors, HumanModelList humans, HookManager hooks, EnableDrawEvent enableDraw)
     {
-        _state  = state;
-        _actors = actors;
-        _humans = humans;
-        _hooks  = hooks;
+        _state      = state;
+        _actors     = actors;
+        _humans     = humans;
+        _hooks      = hooks;
+        _enableDraw = enableDraw;
         _setupMountHook = OptionalHooks.Address<SetupMount>(_hooks, "SetupMount", static () => (nint)MountContainer.MemberFunctionPointers.SetupMount, SetupMountDetour);
         _calculateHeightHook = OptionalHooks.Address<CalculateHeight>(_hooks, "CalculateHeight", static () => (nint)ModelContainer.MemberFunctionPointers.CalculateHeight, CalculateHeightDetour);
         _placeMinionHook = OptionalHooks.Address<PlaceMinion>(_hooks, "PlaceMinion", static () => (nint)Companion.MemberFunctionPointers.PlaceCompanion, PlaceMinionDetour);
         _updateOrnamentHook = _hooks.CreateHook<UpdateOrnament>("UpdTateOrnament", Sigs.UpdateOrnament, UpdateOrnamentDetour, true)!;
-        _applyModelScaleHook = OptionalHooks.Signature<ApplyModelScale>(_hooks, "ApplyModelScale", ApplyModelScaleSig, ApplyModelScaleDetour);
+        _enableDraw.Subscribe(OnEnableDraw, EnableDrawEvent.Priority.ScalingService);
     }
 
     public void Dispose()
     {
+        _enableDraw.Unsubscribe(OnEnableDraw);
         _hooks.DisposeHook("SetupMount");
         _hooks.DisposeHook("CalculateHeight");
         _hooks.DisposeHook("PlaceMinion");
         _hooks.DisposeHook("UpdateOrnament");
-        _hooks.DisposeHook("ApplyModelScale");
     }
 
     private delegate void  SetupMount(MountContainer* container, short mountId, uint unk1, uint unk2, uint unk3, byte unk4);
     private delegate void  UpdateOrnament(OrnamentContainer* ornament);
     private delegate void  PlaceMinion(Companion* character);
     private delegate float CalculateHeight(ModelContainer* character);
-    private delegate void  ApplyModelScale(ModelContainer* container, int scaleId, byte apply);
 
     private readonly Task<Hook<SetupMount>>      _setupMountHook;
     private readonly Task<Hook<UpdateOrnament>>  _updateOrnamentHook;
     private readonly Task<Hook<CalculateHeight>> _calculateHeightHook;
     private readonly Task<Hook<PlaceMinion>>     _placeMinionHook;
-    private readonly Task<Hook<ApplyModelScale>> _applyModelScaleHook;
 
     private void SetupMountDetour(MountContainer* container, short mountId, uint unk1, uint unk2, uint unk3, byte unk4)
     {
@@ -170,19 +167,16 @@ public sealed unsafe class ScalingService : IDisposable, IRequiredService
         character->DrawData.CustomizeData.Height   = height;
     }
 
-    private void ApplyModelScaleDetour(ModelContainer* container, int scaleId, byte apply)
+    private void OnEnableDraw(in Actor actor)
     {
-        var owner = container == null ? null : container->OwnerObject;
-        if (owner == null || !IsHumanBattleChocobo(owner))
-        {
-            _applyModelScaleHook.Result.Original(container, scaleId, apply);
+        if (!actor.IsCharacter)
             return;
-        }
 
-        var modelScale   = owner->ModelScale;
-        owner->ModelScale = 1f;
-        _applyModelScaleHook.Result.Original(container, 0, apply);
-        owner->ModelScale = modelScale;
+        var character = actor.AsCharacter;
+        if (!IsHumanBattleChocobo(character) || Math.Abs(character->GameObject.Scale - 1f) <= 0.0001f)
+            return;
+
+        character->GameObject.Scale = 1f;
     }
 
     private bool IsHumanBattleChocobo(Character* character)

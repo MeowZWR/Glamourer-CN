@@ -35,5 +35,8 @@ public sealed class EnableDrawEvent : EventBase<Actor, EnableDrawEvent.Priority>
     {
         /// <seealso cref="State.StateListener.AfterEnableDraw"/>
         StateListener,
+
+        /// <seealso cref="ScalingService.OnEnableDraw"/>
+        ScalingService,
     }
 }
