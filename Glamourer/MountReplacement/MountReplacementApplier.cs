@@ -1,27 +1,21 @@
 using Dalamud.Hooking;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using Glamourer.Interop.Penumbra;
 using Luna;
-using Lumina.Excel.Sheets;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
 using Penumbra.Api.Wrappers;
 using Penumbra.GameData.Actors;
 using Penumbra.GameData.Interop;
-using Penumbra.GameData.Structs;
-using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
 namespace Glamourer.MountReplacement;
 
 public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposable
 {
-    private const uint   CompanyChocoboMountId = 1;
-    private const int    TemporaryModPriority  = 99;
-    private const int    RefreshCooldownFrames = 30;
-    private const string TemporaryModTag       = "GlamourerMountReplacement";
-    private const string BasePap               = "mount.pap";
+    private const int    TemporaryModPriority = 99;
+    private const string TemporaryModTag      = "GlamourerMountReplacement";
+    private const string BasePap              = "mount.pap";
 
     private const string SetRideBgmSig =
         "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 ?? 83 78 08 06 76 ?? 48 8B 80 C0 00 00 00 66 89 88 4C 02 00 00";
@@ -34,6 +28,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
     private static readonly HashSet<string> NoPaps = [];
 
     private readonly MountReplacementManager _manager;
+    private readonly MountModelOverrides      _models;
     private readonly PenumbraSubscriber      _penumbra;
     private readonly ActorManager            _actors;
     private readonly ActorObjectManager      _objects;
@@ -49,28 +44,23 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
     private readonly Task<Hook<SetRideBgm>> _rideBgmHook;
 
     private readonly Dictionary<(byte Type, ushort Model), HashSet<string>> _riderPaps = [];
-    private readonly PapLoadTable?                                          _papLoadTable;
-    private          Dictionary<string, string>                             _appliedPaps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Guid> _installedCollections = [];
+    private readonly PapLoadTable? _papLoadTable;
 
-    private Guid  _modCollection;
-    private bool  _hasSwaps;
-    private nint   _scaledObject;
-    private float  _baseScale;
-    private float  _writtenScale;
-    private ushort _baseSkeleton;
-    private ushort _swapSkeleton;
-    private int    _refreshCooldown;
-    private uint   _shownTarget;
-    private bool   _modSwapsDirty;
-    private bool   _riderSwapsChanged;
+    private (uint Source, uint Target, Guid Collection, ushort Skeleton) _request;
+    private uint _appliedTarget;
+    private bool _modSwapsDirty;
+
+    internal string? ActiveStatus { get; private set; }
 
     private delegate nint SetRideBgm(ushort bgmId);
 
-    public MountReplacementApplier(MountReplacementManager manager, PenumbraSubscriber penumbra, ActorManager actors,
-        ActorObjectManager objects, IDataManager gameData, IClientState clientState, IFramework framework, HookManager hooks,
+    public MountReplacementApplier(MountReplacementManager manager, MountModelOverrides models, PenumbraSubscriber penumbra,
+        ActorManager actors, ActorObjectManager objects, IDataManager gameData, IClientState clientState, IFramework framework, HookManager hooks,
         IDalamudPluginInterface pluginInterface)
     {
         _manager     = manager;
+        _models      = models;
         _penumbra    = penumbra;
         _actors      = actors;
         _objects     = objects;
@@ -83,66 +73,47 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         _addTemporaryMod     = new AddTemporaryMod(pluginInterface);
         _removeTemporaryMod  = new RemoveTemporaryMod(pluginInterface);
         _resolvePath         = new ResolvePath(pluginInterface);
-        _penumbraInitialized = Initialized.Subscriber(pluginInterface, RefreshModdedRiders);
+        _penumbraInitialized = Initialized.Subscriber(pluginInterface, OnPenumbraInitialized);
         _modSettingChanged   = ModSettingChanged.Subscriber(pluginInterface, OnModSettingChanged);
         _penumbra.GameState.CreatingCharacterBase += OnCreatingCharacterBase;
+        _penumbra.Collections.CollectionChanged   += OnCollectionChanged;
         _manager.Changed                          += OnChanged;
-        _clientState.Login                        += UpdateAnimationSwaps;
+        _clientState.Login                        += OnPenumbraInitialized;
         _framework.Update                         += OnFramework;
-        if (TryGetDrawnSkeleton(out var skeleton))
-            _swapSkeleton = skeleton;
-        UpdateAnimationSwaps();
-        _shownTarget = CurrentShownTarget();
+        _modSwapsDirty = true;
     }
 
     public void Dispose()
     {
         _penumbra.GameState.CreatingCharacterBase -= OnCreatingCharacterBase;
+        _penumbra.Collections.CollectionChanged   -= OnCollectionChanged;
         _manager.Changed                          -= OnChanged;
-        _clientState.Login                        -= UpdateAnimationSwaps;
+        _clientState.Login                        -= OnPenumbraInitialized;
         _framework.Update                         -= OnFramework;
         _hooks.DisposeHook("MountReplacementRideBgm");
         _penumbraInitialized.Dispose();
         _modSettingChanged.Dispose();
-        ClearAnimationSwaps();
+        ClearSwaps();
+        _models.RestoreAll();
+        if (_appliedTarget != 0 && TryGetCurrentMount(out var mount, out _))
+            _penumbra.Redraw(mount.Index.Index);
     }
 
     private void OnCreatingCharacterBase(in CreatingCharacterBaseArguments args)
     {
-        if (!_manager.Enabled)
-            return;
-
-        var identifier = ((Actor)args.GameObject).GetIdentifier(_actors);
+        Actor actor = args.GameObject;
+        var identifier = actor.GetIdentifier(_actors);
         if (!_manager.IsLocalPlayerMount(identifier))
-            return;
-
-        if (!_manager.TryGetTarget(identifier.DataId.Id, out var target))
         {
-            _shownTarget = 0;
+            _models.ApplyRemoteOnCreation(actor, args.ModelId);
             return;
         }
 
-        _shownTarget         = target.Id;
-        *(uint*)args.ModelId = target.ModelChara;
-        _manager.Mounts.TryGetValue(identifier.DataId.Id, out var source);
-        if (source != null)
-            ApplyMountScale(args.GameObject, source, target);
-        var equip = (CharacterArmor*)args.EquipData;
-        if (target.Id is CompanyChocoboMountId)
-        {
-            var (head, body, legs) = GetBarding();
-            equip[0] = head;
-            equip[1] = body;
-            equip[3] = target.Legs.With((StainId)UIState.Instance()->Buddy.CompanionInfo.CurrentColorStainId);
-            equip[4] = legs;
-        }
-        else if (target.HasEquipment || source == null || source.ModelChara != target.ModelChara)
-        {
-            equip[0] = target.Head;
-            equip[1] = target.Body;
-            equip[3] = target.Legs;
-            equip[4] = target.Feet;
-        }
+        // Penumbra has selected the collection and has yet to request the draw object's resources.
+        UpdateReplacement(identifier.DataId.Id, args.CollectionId);
+        var target = _manager.Mounts.GetValueOrDefault(_appliedTarget);
+        if (!_models.ApplyLocalOnCreation(actor, args.ModelId, target) && target != null)
+            ActiveStatus = $"无法应用 {target.Name} 的模型 ID。游戏创建坐骑时传入了意外的模型 ID。";
     }
 
     private nint SetRideBgmDetour(ushort bgmId)
@@ -156,7 +127,8 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
                 if (mountId != 0
                  && _manager.Mounts.TryGetValue(mountId, out var source)
                  && bgmId == source.RideBgmId
-                 && _manager.TryGetTarget(mountId, out var target)
+                 && mountId == _request.Source
+                 && _manager.Mounts.TryGetValue(_appliedTarget, out var target)
                  && target.RideBgmId != 0
                  && target.RideBgmId != bgmId)
                     bgmId = target.RideBgmId;
@@ -166,87 +138,72 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         return _rideBgmHook.Result.Original(bgmId);
     }
 
-    private (CharacterArmor Head, CharacterArmor Body, CharacterArmor Legs) GetBarding()
-    {
-        var ids   = UIState.Instance()->Buddy.CompanionInfo.BuddyEquipRowIds;
-        var sheet = _gameData.GetExcelSheet<BuddyEquip>();
-        var head  = sheet.TryGetRow(ids[0], out var headRow) ? headRow.ModelTop : 0;
-        var body  = sheet.TryGetRow(ids[1], out var bodyRow) ? bodyRow.ModelBody : 0;
-        var legs  = sheet.TryGetRow(ids[2], out var legsRow) ? legsRow.ModelLegs : 0;
-        return (MountReplacementManager.ToArmor(head), MountReplacementManager.ToArmor(body), MountReplacementManager.ToArmor(legs));
-    }
-
     private void OnChanged()
-    {
-        UpdateAnimationSwaps();
-        if (!TryGetCurrentMount(out var mount, out var mountId))
-            return;
+        => RefreshCurrentMount(force: false);
 
-        var next = _manager.TryGetTarget(mountId, out var target) ? target.Id : 0;
-        if (next == _shownTarget)
-            return;
-
-        _penumbra.Redraw(mount.Index.Index);
-        RedrawPlayer();
-        _shownTarget = next;
-    }
+    private void OnPenumbraInitialized()
+        => _modSwapsDirty = true;
 
     private void OnModSettingChanged(ModSettingChange type, Guid collectionId, string modDirectory, bool inherited)
     {
-        if (type is ModSettingChange.TemporaryMod or ModSettingChange.TemporarySetting)
-            return;
-
-        _modSwapsDirty = true;
+        if (type is not (ModSettingChange.TemporaryMod or ModSettingChange.TemporarySetting)
+         && (collectionId == Guid.Empty || collectionId == _request.Collection || _installedCollections.Contains(collectionId)))
+            _modSwapsDirty = true;
     }
 
-    private void RefreshModdedRiders()
+    private void OnCollectionChanged(in CollectionChangedArguments args)
     {
-        UpdateAnimationSwaps();
-        if (!_riderSwapsChanged || !_manager.Enabled || !TryGetCurrentMount(out _, out _))
-            return;
-
-        if (_refreshCooldown == 0)
-            _refreshCooldown = RefreshCooldownFrames;
-        RedrawPlayer();
+        if ((byte)args.Type is not ((byte)ApiCollectionType.Current or ApiCollectionTypeExtensions.Inactive or ApiCollectionTypeExtensions.Temporary))
+            _modSwapsDirty = true;
     }
 
     private void OnFramework(IFramework framework)
     {
-        if (_modSwapsDirty)
+        _models.Prune();
+        var refresh = _modSwapsDirty;
+        _modSwapsDirty = false;
+
+        if (!_manager.Enabled && _request.Source == 0 && !refresh)
+            return;
+
+        if (!TryGetCurrentMount(out _, out var mountId))
         {
-            _modSwapsDirty = false;
-            RefreshModdedRiders();
+            if (_request.Source != 0 || (refresh && _installedCollections.Count > 0))
+                UpdateReplacement(0, Guid.Empty, force: refresh);
+            return;
         }
 
-        if (_refreshCooldown > 0)
-        {
-            --_refreshCooldown;
-            return;
-        }
-
-        if (!_manager.Enabled || !TryGetDrawnSkeleton(out var skeleton) || skeleton == _swapSkeleton)
-            return;
-
-        var refresh = _swapSkeleton != 0;
-        _swapSkeleton = skeleton;
-        UpdateAnimationSwaps();
-        if (!refresh || !TryGetCurrentMount(out var mount, out _))
-            return;
-
-        _refreshCooldown = RefreshCooldownFrames;
-        _penumbra.Redraw(mount.Index.Index);
-        RedrawPlayer();
+        TryGetPlayerSkeleton(out var skeleton);
+        if (refresh || mountId != _request.Source || skeleton != _request.Skeleton)
+            RefreshCurrentMount(force: refresh);
     }
 
-    private void RedrawPlayer()
+    private void RefreshCurrentMount(bool force)
     {
-        var player = _objects.Player;
-        if (player.Valid)
-            _penumbra.Redraw(player.Index.Index);
-    }
+        if (!TryGetCurrentMount(out var mount, out var mountId))
+        {
+            UpdateReplacement(0, Guid.Empty);
+            return;
+        }
 
-    private uint CurrentShownTarget()
-        => TryGetCurrentMount(out _, out var mountId) && _manager.TryGetTarget(mountId, out var target) ? target.Id : 0;
+        try
+        {
+            var collection = _manager.Enabled && _penumbra.Available
+                ? _penumbra.Collections.ObjectCollectionId(mount.Index.Index).Identifier
+                : Guid.Empty;
+            if (!UpdateReplacement(mountId, collection, force))
+                return;
+
+            _penumbra.Redraw(mount.Index.Index);
+            var player = _objects.Player;
+            if (player.Valid)
+                _penumbra.Redraw(player.Index.Index);
+        }
+        catch (Exception e)
+        {
+            Glamourer.Log.Warning($"[MountReplacement] Could not refresh the current mount: {e.Message}");
+        }
+    }
 
     private bool TryGetCurrentMount(out Actor mount, out uint mountId)
     {
@@ -263,71 +220,83 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         return true;
     }
 
-    private void UpdateAnimationSwaps()
+    private bool UpdateReplacement(uint mountId, Guid mountCollection, bool force = false)
     {
-        if (TryGetDrawnSkeleton(out var drawn))
-            _swapSkeleton = drawn;
-        else if (_swapSkeleton == 0 && TryGetPlayerSkeleton(out var fallback))
-            _swapSkeleton = fallback;
+        var target = mountId != 0 && _manager.TryGetTarget(mountId, out var match) ? match : null;
 
-        var swaps = new Dictionary<string, string>();
-        if (_manager.Enabled)
-        {
-            foreach (var rule in _manager.Rules)
-            {
-                if (!rule.Enabled || rule.Source != 0 || !_manager.Mounts.TryGetValue(rule.Target, out var target))
-                    continue;
-
-                foreach (var source in _manager.Mounts.Values)
-                    AddSwaps(swaps, source, target);
-            }
-
-            foreach (var rule in _manager.Rules)
-            {
-                if (rule.Enabled
-                 && rule.Source != 0
-                 && _manager.Mounts.TryGetValue(rule.Source, out var source)
-                 && _manager.Mounts.TryGetValue(rule.Target, out var target))
-                    AddSwaps(swaps, source, target);
-            }
-        }
-
-        SetAnimationSwaps(swaps);
-        _riderSwapsChanged = CommitPapSwaps(swaps);
-    }
-
-    private void AddSwaps(Dictionary<string, string> swaps, MountInfo source, MountInfo target)
-    {
-        if (source.Id == target.Id)
-            return;
-
-        AddAnimationSwaps(swaps, source, target);
-        AddSoundSwaps(swaps, source, target);
-    }
-
-    private bool CommitPapSwaps(Dictionary<string, string> swaps)
-    {
-        var paps = swaps.Where(p => IsPap(p.Key)).ToDictionary(StringComparer.OrdinalIgnoreCase);
-        if (paps.Count == _appliedPaps.Count
-         && paps.All(p => _appliedPaps.TryGetValue(p.Key, out var applied) && applied.Equals(p.Value, StringComparison.OrdinalIgnoreCase)))
+        TryGetPlayerSkeleton(out var skeleton);
+        var request = (mountId, target?.Id ?? 0, mountCollection, skeleton);
+        if (!force && _request == request)
             return false;
 
-        _appliedPaps = paps;
+        _request = request;
+        var hadReplacement = _appliedTarget != 0;
+        _appliedTarget = 0;
+        ActiveStatus = null;
+        ClearSwaps();
+        if (target == null || !_manager.Mounts.TryGetValue(mountId, out var source))
+            return hadReplacement;
+
+        if (MountModelState.CompatibilityIssue(source, target) is { } issue)
+        {
+            ActiveStatus = $"{source.Name} → {target.Name}：{issue}";
+            return hadReplacement;
+        }
+
+        if (!_penumbra.Available)
+        {
+            ActiveStatus = "Penumbra 当前不可用，无法重绘坐骑。";
+            return hadReplacement;
+        }
+
+        _appliedTarget = target.Id;
+        ActiveStatus = $"模型 ID 同步（{source.Name} → {target.Name}）";
+        if (_installedCollections.Count > 0)
+        {
+            ActiveStatus += "。Penumbra 未能移除上一次的骑手姿势和音效映射。";
+            return true;
+        }
+
+        try
+        {
+            var playerCollection = _penumbra.Collections.PlayerCollectionId.Identifier;
+            if (playerCollection == Guid.Empty || mountCollection == Guid.Empty)
+            {
+                ActiveStatus += "。无法取得骑手姿势和音效使用的 Penumbra 集合。";
+                return true;
+            }
+
+            var playerPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            AddRiderAnimationSwaps(playerPaths, source, target, skeleton);
+            foreach (var (path, destination) in playerPaths.ToArray())
+                playerPaths[path] = ResolvePathInCollection(playerCollection, destination);
+
+            var sounds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            AddSoundSwaps(sounds, source, target);
+            foreach (var (path, destination) in sounds)
+                playerPaths[path] = destination;
+
+            if ((mountCollection == playerCollection || InstallSwaps(mountCollection, sounds))
+             && InstallSwaps(playerCollection, playerPaths))
+                return true;
+        }
+        catch (Exception e)
+        {
+            Glamourer.Log.Warning($"[MountReplacement] Could not apply rider and sound swaps for {source.Id} → {target.Id}: {e.Message}");
+        }
+
+        ClearSwaps();
+        ActiveStatus += "。Penumbra 未能注册骑手姿势和音效映射。";
         return true;
     }
-
-    private static bool IsPap(string path)
-        => path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase);
 
     private static string FallbackPap(string name)
         => name == BasePap ? "mount01.pap" : BasePap;
 
-    private void AddAnimationSwaps(Dictionary<string, string> swaps, MountInfo source, MountInfo target)
+    private void AddRiderAnimationSwaps(Dictionary<string, string> swaps, MountInfo source, MountInfo target, ushort skeleton)
     {
-        if (_papLoadTable == null || _swapSkeleton == 0)
+        if (_papLoadTable == null || skeleton == 0)
             return;
-
-        var skeleton = _swapSkeleton;
 
         var sourcePaps = RiderPaps(source);
         var targetPaps = RiderPaps(target);
@@ -367,67 +336,17 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         return _gameData.FileExists(path) ? path : null;
     }
 
-    private void ApplyMountScale(nint gameObject, MountInfo source, MountInfo target)
-    {
-        var skeleton = _swapSkeleton;
-        if (skeleton == 0 && !TryGetPlayerSkeleton(out skeleton))
-            return;
-
-        var index = skeleton / 100 - 1;
-        if ((uint)index >= (uint)source.RaceScales.Length || index >= target.RaceScales.Length)
-            return;
-
-        var targetFactor = (float)target.RaceScales[index];
-        var mount        = (GameObject*)gameObject;
-        if (_baseSkeleton == 0 || _scaledObject != gameObject || Math.Abs(mount->Scale - _writtenScale) > 0.0001f)
-        {
-            _baseScale     = mount->Scale;
-            _baseSkeleton  = skeleton;
-            _scaledObject  = gameObject;
-        }
-
-        var baseIndex = _baseSkeleton / 100 - 1;
-        if ((uint)baseIndex >= (uint)source.RaceScales.Length)
-            return;
-
-        var baseFactor = (float)source.RaceScales[baseIndex];
-        if (baseFactor <= 0 || targetFactor <= 0)
-            return;
-
-        var next = _baseScale * (targetFactor / baseFactor);
-        if (Math.Abs(mount->Scale - next) <= 0.0001f)
-        {
-            _writtenScale = mount->Scale;
-            return;
-        }
-
-        mount->Scale  = next;
-        _writtenScale = next;
-    }
-
-    private bool TryGetDrawnSkeleton(out ushort skeleton)
-    {
-        skeleton = 0;
-        var player = _objects.Player;
-        if (!player.IsCharacter || !player.Model.IsHuman)
-            return false;
-
-        var customize = player.Model.AsHuman->Customize;
-        skeleton = SkeletonOf(customize.Race, customize.Tribe, customize.Sex);
-        return true;
-    }
-
     private bool TryGetPlayerSkeleton(out ushort skeleton)
-    {
-        if (TryGetDrawnSkeleton(out skeleton))
-            return true;
+        => TryGetRiderSkeleton(_objects.Player, out skeleton);
 
+    internal static bool TryGetRiderSkeleton(Actor rider, out ushort skeleton)
+    {
         skeleton = 0;
-        var player = _objects.Player;
-        if (!player.IsCharacter)
+        if (!rider.IsCharacter)
             return false;
 
-        var customize = player.AsCharacter->DrawData.CustomizeData;
+        var model = rider.Model;
+        var customize = model.IsHuman ? model.AsHuman->Customize : rider.AsCharacter->DrawData.CustomizeData;
         skeleton = SkeletonOf(customize.Race, customize.Tribe, customize.Sex);
         return true;
     }
@@ -501,84 +420,49 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         return _riderPaps[key] = names;
     }
 
-    private void SetAnimationSwaps(Dictionary<string, string> swaps)
+    private string ResolvePathInCollection(Guid collection, string path)
     {
-        if (!_penumbra.Available)
-            return;
+        var result = _resolvePath.Invoke(collection, path, out var resolved);
+        if (result != PenumbraApiEc.Success || string.IsNullOrEmpty(resolved))
+            return path;
 
-        try
-        {
-            ClearAnimationSwaps();
-            if (swaps.Count == 0)
-                return;
-
-            var player = _objects.Player;
-            var collection = player.Valid
-                ? _penumbra.Collections.ObjectCollectionId(player.Index.Index).Identifier
-                : _penumbra.Collections.PlayerCollectionId.Identifier;
-            if (collection == Guid.Empty)
-                return;
-
-            ResolveModdedPaps(collection, swaps);
-            var ec = _addTemporaryMod.Invoke(TemporaryModTag, collection, swaps, "", TemporaryModPriority);
-            _hasSwaps      = ec == PenumbraApiEc.Success;
-            _modCollection = collection;
-            Glamourer.Log.Debug($"[MountReplacement] Mount file swaps {swaps.Count}: {ec}.");
-        }
-        catch (Exception e)
-        {
-            Glamourer.Log.Warning($"[MountReplacement] Failed to set rider animation swaps: {e.Message}");
-        }
+        var normalized = resolved.Replace('\\', '/');
+        return path.Equals(normalized, StringComparison.OrdinalIgnoreCase) ? path : resolved;
     }
 
-    private void ResolveModdedPaps(Guid collection, Dictionary<string, string> swaps)
+    private bool InstallSwaps(Guid collection, Dictionary<string, string> swaps)
     {
-        var resolved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var source in swaps.Keys.ToArray())
-        {
-            var dest = swaps[source];
-            if (!IsPap(dest))
-                continue;
+        if (swaps.Count == 0)
+            return true;
 
-            if (!resolved.TryGetValue(dest, out var path))
+        var result = _addTemporaryMod.Invoke(TemporaryModTag, collection, swaps, string.Empty, TemporaryModPriority);
+        if (result != PenumbraApiEc.Success)
+        {
+            Glamourer.Log.Warning($"[MountReplacement] Failed to register rider and sound swaps: {result}.");
+            return false;
+        }
+
+        _installedCollections.Add(collection);
+        Glamourer.Log.Debug($"[MountReplacement] Registered {swaps.Count} rider and sound swaps for {collection}.");
+        return true;
+    }
+
+    private void ClearSwaps()
+    {
+        foreach (var collection in _installedCollections.ToArray())
+        {
+            try
             {
-                path = dest;
-                try
-                {
-                    if (_resolvePath.Invoke(collection, dest, out var result) == PenumbraApiEc.Success && !string.IsNullOrEmpty(result))
-                    {
-                        var gamePath = dest.Replace('\\', '/');
-                        var modPath  = result.Replace('\\', '/');
-                        if (!gamePath.Equals(modPath, StringComparison.OrdinalIgnoreCase))
-                            path = result;
-                    }
-                }
-                catch (Exception e)
-                {
-                    Glamourer.Log.Debug($"[MountReplacement] Failed to resolve {dest}: {e.Message}");
-                }
-
-                resolved[dest] = path;
+                var result = _removeTemporaryMod.Invoke(TemporaryModTag, collection, TemporaryModPriority);
+                if (result is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged or PenumbraApiEc.CollectionMissing)
+                    _installedCollections.Remove(collection);
+                else
+                    Glamourer.Log.Warning($"[MountReplacement] Failed to remove mount resources: {result}.");
             }
-
-            swaps[source] = path;
+            catch (Exception e)
+            {
+                Glamourer.Log.Warning($"[MountReplacement] Failed to remove mount resources: {e.Message}");
+            }
         }
-    }
-
-    private void ClearAnimationSwaps()
-    {
-        if (!_hasSwaps)
-            return;
-
-        try
-        {
-            _removeTemporaryMod.Invoke(TemporaryModTag, _modCollection, TemporaryModPriority);
-        }
-        catch (Exception e)
-        {
-            Glamourer.Log.Warning($"[MountReplacement] Failed to remove rider animation swaps: {e.Message}");
-        }
-
-        _hasSwaps = false;
     }
 }

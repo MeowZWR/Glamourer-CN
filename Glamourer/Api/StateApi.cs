@@ -4,6 +4,7 @@ using Glamourer.Api.Enums;
 using Glamourer.Automation;
 using Glamourer.Designs;
 using Glamourer.Events;
+using Glamourer.MountReplacement;
 using Glamourer.State;
 using Luna;
 using Newtonsoft.Json.Linq;
@@ -23,6 +24,7 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
     private readonly StateChanged       _stateChanged;
     private readonly StateFinalized     _stateFinalized;
     private readonly GPoseService       _gPose;
+    private readonly MountModelOverrides _mountModels;
 
     public StateApi(ApiHelpers helpers,
         StateManager stateManager,
@@ -32,7 +34,8 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
         AutoRedrawChanged autoRedraw,
         StateChanged stateChanged,
         StateFinalized stateFinalized,
-        GPoseService gPose)
+        GPoseService gPose,
+        MountModelOverrides mountModels)
     {
         _helpers        = helpers;
         _stateManager   = stateManager;
@@ -43,10 +46,12 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
         _stateChanged   = stateChanged;
         _stateFinalized = stateFinalized;
         _gPose          = gPose;
+        _mountModels    = mountModels;
         _autoRedraw.Subscribe(OnAutoRedrawChange, AutoRedrawChanged.Priority.StateApi);
         _stateChanged.Subscribe(OnStateChanged, Events.StateChanged.Priority.GlamourerIpc);
         _stateFinalized.Subscribe(OnStateFinalized, Events.StateFinalized.Priority.StateApi);
         _gPose.Subscribe(OnGPoseChange, GPoseService.Priority.StateApi);
+        _mountModels.LocalStateChanged += OnMountModelChanged;
     }
 
     public void Dispose()
@@ -55,16 +60,34 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
         _stateChanged.Unsubscribe(OnStateChanged);
         _stateFinalized.Unsubscribe(OnStateFinalized);
         _gPose.Unsubscribe(OnGPoseChange);
+        _mountModels.LocalStateChanged -= OnMountModelChanged;
     }
 
     public (GlamourerApiEc, JObject?) GetState(int objectIndex, uint key)
-        => Convert(_helpers.FindState(objectIndex), key);
+    {
+        var (result, design) = Convert(_helpers.FindState(objectIndex), key);
+        if (design != null && _mountModels.TryGetLocalState(_objects.Objects[objectIndex], out var mountModel))
+            mountModel.WriteTo(design);
+
+        return (result, design);
+    }
 
     public (GlamourerApiEc, JObject?) GetStateName(string playerName, uint key)
         => Convert(_helpers.FindStates(playerName).FirstOrDefault(), key);
 
     public (GlamourerApiEc, string?) GetStateBase64(int objectIndex, uint key)
-        => ConvertBase64(_helpers.FindState(objectIndex), key);
+    {
+        var state = _helpers.FindState(objectIndex);
+        if (!_mountModels.TryGetLocalState(_objects.Objects[objectIndex], out var mountModel))
+            return ConvertBase64(state, key);
+
+        var (result, design) = Convert(state, key);
+        if (design == null)
+            return (result, null);
+
+        mountModel.WriteTo(design);
+        return (result, MountModelState.Encode(design));
+    }
 
     public (GlamourerApiEc, string?) GetStateBase64Name(string objectName, uint key)
         => ConvertBase64(_helpers.FindStates(objectName).FirstOrDefault(), key);
@@ -72,6 +95,20 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
     public GlamourerApiEc ApplyState(object applyState, int objectIndex, uint key, ApplyFlag flags)
     {
         var args = ApiHelpers.Args("Index", objectIndex, "Key", key, "Flags", flags);
+        var actor = _objects.Objects[objectIndex];
+        var applyMountModel = (flags & ApplyFlag.Customization) != 0 && _mountModels.IsRemoteMount(actor);
+        if (applyMountModel && MountModelState.TryRead(applyState, out var mountModel))
+        {
+            if (mountModel is not { } model)
+                return ApiHelpers.Return(GlamourerApiEc.InvalidState, args);
+            if (_helpers.FindState(objectIndex) is not { } mountState)
+                return ApiHelpers.Return(GlamourerApiEc.ActorNotFound, args);
+            if (!mountState.CanUnlock(key))
+                return ApiHelpers.Return(GlamourerApiEc.InvalidKey, args);
+
+            return ApiHelpers.Return(_mountModels.ApplyRemote(actor, model, key), args);
+        }
+
         if (Convert(applyState, flags, out var version) is not { } design)
             return ApiHelpers.Return(GlamourerApiEc.InvalidState, args);
 
@@ -83,6 +120,9 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
 
         if (version < 3 && state.ModelData.ModelId != 0)
             return ApiHelpers.Return(GlamourerApiEc.ActorNotHuman, args);
+
+        if (applyMountModel)
+            _mountModels.ClearRemote(actor, key);
 
         ApplyDesign(state, design, key, flags);
         return ApiHelpers.Return(GlamourerApiEc.Success, args);
@@ -170,11 +210,12 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
         if (_helpers.FindExistingState(objectIndex, out var state) != GlamourerApiEc.Success)
             return ApiHelpers.Return(GlamourerApiEc.ActorNotFound, args);
 
-        if (state == null)
-            return ApiHelpers.Return(GlamourerApiEc.NothingDone, args);
-
-        if (!state.CanUnlock(key))
+        if (state != null && !state.CanUnlock(key))
             return ApiHelpers.Return(GlamourerApiEc.InvalidKey, args);
+
+        var cleared = (flags & ApplyFlag.Customization) != 0 && _mountModels.ClearRemote(_objects.Objects[objectIndex], key);
+        if (state == null)
+            return ApiHelpers.Return(cleared ? GlamourerApiEc.Success : GlamourerApiEc.NothingDone, args);
 
         Revert(state, key, flags);
         return ApiHelpers.Return(GlamourerApiEc.Success, args);
@@ -431,6 +472,12 @@ public sealed class StateApi : IGlamourerApiState, IApiService, IDisposable
 
     private void OnAutoRedrawChange(in bool autoReload)
         => AutoReloadGearChanged?.Invoke(autoReload);
+
+    private void OnMountModelChanged(nint address)
+    {
+        StateChanged?.Invoke(address);
+        StateChangedWithType?.Invoke(address, StateChangeType.Model);
+    }
 
     private void OnStateChanged(in StateChanged.Arguments arguments)
     {

@@ -9,14 +9,16 @@ namespace Glamourer.MountReplacement.Gui;
 public sealed class MountReplacementTab : ITab<MainTabType>
 {
     private readonly MountReplacementManager _manager;
+    private readonly MountReplacementApplier  _applier;
     private readonly Configuration           _config;
     private readonly MountCombo              _sourceCombo;
     private readonly MountCombo              _targetCombo;
     private          Action?                 _endAction;
 
-    public MountReplacementTab(MountReplacementManager manager, Configuration config)
+    public MountReplacementTab(MountReplacementManager manager, MountReplacementApplier applier, Configuration config)
     {
         _manager     = manager;
+        _applier     = applier;
         _config      = config;
         _sourceCombo = new MountCombo(manager, MountCombo.AnyLabel);
         _targetCombo = new MountCombo(manager, MountCombo.UnsetLabel);
@@ -38,7 +40,9 @@ public sealed class MountReplacementTab : ITab<MainTabType>
             _manager.SetEnabled(enabled);
         Im.Line.Same();
         LunaStyle.DrawAlignedHelpMarker(
-            "召唤原坐骑时，在本地将其外观显示为另一坐骑。多人坐骑乘客位置可能显示异常。\n所选坐骑的规则优先于「任意坐骑」规则。"u8);
+            "坐骑外观、尺寸和本体动作跟随目标坐骑。双方使用支持坐骑同步的 Glamourer 时，Lightless 可同步替换。所选坐骑的规则优先于「任意坐骑」。"u8);
+        if (_applier.ActiveStatus is { } status)
+            Im.TextWrapped(status);
         Im.Separator();
 
         using var table = Im.Table.Begin("MountReplacementTable"u8, 4, TableFlags.RowBackground | TableFlags.ScrollY);
@@ -107,19 +111,14 @@ public sealed class MountReplacementTab : ITab<MainTabType>
             Im.Tooltip.OnHover(warning);
     }
 
-    private ReadOnlySpan<byte> Warning(MountReplacementRule rule)
+    private StringU8 Warning(MountReplacementRule rule)
     {
         if (!_manager.Mounts.TryGetValue(rule.Source, out var source) || !_manager.Mounts.TryGetValue(rule.Target, out var target))
-            return [];
+            return StringU8.Empty;
 
-        var seats  = source.ExtraSeats != target.ExtraSeats;
-        var flying = source.IsFlying != target.IsFlying;
-        return (seats, flying) switch
-        {
-            (false, false) => [],
-            (true, true)   => "两个坐骑的座位数和飞行能力不同，乘客位置和飞行动作可能显示异常。"u8,
-            (true, false)  => "两个坐骑的座位数不同，乘客位置可能显示异常。"u8,
-            _              => "两个坐骑的飞行能力不同，飞行动作可能显示异常。"u8,
-        };
+        if (source.Id == target.Id)
+            return new StringU8("原坐骑与目标坐骑相同。"u8);
+
+        return MountModelState.CompatibilityIssue(source, target) is { } error ? new StringPair(error).Utf8 : StringU8.Empty;
     }
 }

@@ -1,0 +1,262 @@
+using Dalamud.Game.ClientState.Objects.Enums;
+using Glamourer.Api.Enums;
+using Glamourer.Interop.Penumbra;
+using Luna;
+using Penumbra.GameData.Actors;
+using Penumbra.GameData.Enums;
+using Penumbra.GameData.Interop;
+
+namespace Glamourer.MountReplacement;
+
+public sealed unsafe class MountModelOverrides(MountReplacementManager manager, ActorManager actors,
+    ActorObjectManager objects, PenumbraSubscriber penumbra) : IService
+{
+    private readonly Lock _lock = new();
+    private readonly Dictionary<ushort, RemoteOverride> _remote = [];
+    private readonly Dictionary<ushort, ScaledMount> _scales = [];
+    private (MountInstance Mount, MountModelState State)? _local;
+
+    internal event Action<nint>? LocalStateChanged;
+
+    internal bool TryGetLocalState(Actor actor, out MountModelState state)
+    {
+        state = default;
+        lock (_lock)
+        {
+            if (_local is not { } applied || applied.Mount.Address != actor.Address
+             || !TryGetInstance(actor, out var mount, out _, out _) || applied.Mount != mount)
+                return false;
+
+            state = applied.State;
+            return true;
+        }
+    }
+
+    internal bool ApplyLocalOnCreation(Actor actor, nint modelId, MountInfo? target)
+    {
+        if (!TryGetInstance(actor, out var mount, out var identifier, out var rider) || !manager.IsLocalPlayerMount(identifier))
+            return false;
+
+        (MountInstance Mount, MountModelState State)? applied = null;
+        var accepted = target == null;
+        MountInfo? source = null;
+        if (target != null && manager.Mounts.TryGetValue(mount.SourceMountId, out source))
+        {
+            accepted = TrySetModelId(modelId, source.ModelChara, target.ModelChara);
+            if (accepted)
+                applied = (mount, new MountModelState(source.Id, target.Id, target.ModelChara));
+        }
+
+        lock (_lock)
+        {
+            if (accepted && source != null && target != null)
+                ApplyScale(actor, mount, rider, source, target);
+            else
+                RestoreScale(actor, mount);
+
+            if (_local == applied)
+                return accepted;
+
+            _local = applied;
+        }
+
+        LocalStateChanged?.Invoke(actor.Address);
+        return accepted;
+    }
+
+    internal bool IsRemoteMount(Actor actor)
+        => TryGetInstance(actor, out _, out var identifier, out _) && !manager.IsLocalPlayerMount(identifier);
+
+    internal GlamourerApiEc ApplyRemote(Actor actor, MountModelState state, uint key)
+    {
+        if (!TryGetInstance(actor, out var mount, out var identifier, out _) || manager.IsLocalPlayerMount(identifier))
+            return GlamourerApiEc.InvalidState;
+
+        // Lightless can deliver an update for the previous mount after the other player has changed mounts.
+        if (mount.SourceMountId != state.SourceMountId)
+            return GlamourerApiEc.Success;
+
+        if (!state.TryResolve(manager.Mounts, out var source, out var target))
+            return GlamourerApiEc.InvalidState;
+
+        if (!penumbra.Available)
+            return GlamourerApiEc.UnknownError;
+
+        if (source.Id == target.Id)
+        {
+            ClearRemote(actor, key);
+            return GlamourerApiEc.Success;
+        }
+
+        var next = new RemoteOverride(mount, source, target, key);
+        lock (_lock)
+        {
+            if (_remote.TryGetValue(mount.Index, out var previous) && previous.Mount == mount)
+            {
+                if (previous.Key != key)
+                    return GlamourerApiEc.InvalidKey;
+                if (previous == next)
+                    return GlamourerApiEc.Success;
+            }
+
+            _remote[mount.Index] = next;
+        }
+
+        penumbra.Redraw(mount.Index);
+        return GlamourerApiEc.Success;
+    }
+
+    internal bool ClearRemote(Actor actor, uint key)
+    {
+        if (!TryGetInstance(actor, out var mount, out _, out _))
+            return false;
+
+        lock (_lock)
+        {
+            if (!_remote.TryGetValue(mount.Index, out var applied) || applied.Mount != mount || applied.Key != key)
+                return false;
+
+            _remote.Remove(mount.Index);
+            RestoreScale(actor, mount);
+        }
+
+        penumbra.Redraw(mount.Index);
+        return true;
+    }
+
+    internal void ApplyRemoteOnCreation(Actor actor, nint modelId)
+    {
+        lock (_lock)
+        {
+            if (_remote.Count == 0 || !_remote.TryGetValue(actor.Index.Index, out var applied)
+             || !TryGetInstance(actor, out var mount, out _, out var rider) || applied.Mount != mount)
+                return;
+
+            if (TrySetModelId(modelId, applied.Source.ModelChara, applied.Target.ModelChara))
+                ApplyScale(actor, mount, rider, applied.Source, applied.Target);
+            else
+                RestoreScale(actor, mount);
+        }
+    }
+
+    internal void Prune()
+    {
+        lock (_lock)
+        {
+            foreach (var (index, applied) in _remote)
+            {
+                if (!TryGetInstance(objects.Objects[index], out var mount, out _, out _) || applied.Mount != mount)
+                    _remote.Remove(index);
+            }
+
+            if (_local is { } local
+             && (!TryGetInstance(objects.Objects[local.Mount.Index], out var localMount, out _, out _) || localMount != local.Mount))
+                _local = null;
+
+            foreach (var (index, scaled) in _scales)
+            {
+                var actor = objects.Objects[index];
+                if (!TryGetInstance(actor, out var mount, out _, out var rider) || scaled.Mount != mount)
+                    _scales.Remove(index);
+                else
+                    scaled.Apply(actor, rider);
+            }
+        }
+    }
+
+    internal void RestoreAll()
+    {
+        RemoteOverride[] active;
+        lock (_lock)
+        {
+            active = _remote.Values.ToArray();
+            _remote.Clear();
+            _local = null;
+
+            foreach (var (index, scaled) in _scales)
+            {
+                var actor = objects.Objects[index];
+                if (TryGetInstance(actor, out var mount, out _, out _) && mount == scaled.Mount)
+                    scaled.Scale.Restore(ref actor.AsObject->Scale);
+            }
+
+            _scales.Clear();
+        }
+
+        foreach (var applied in active)
+        {
+            if (TryGetInstance(objects.Objects[applied.Mount.Index], out var mount, out _, out _) && mount == applied.Mount)
+                penumbra.Redraw(mount.Index);
+        }
+    }
+
+    private void ApplyScale(Actor actor, MountInstance mount, Actor rider, MountInfo source, MountInfo target)
+    {
+        if (!_scales.TryGetValue(mount.Index, out var scaled) || scaled.Mount != mount)
+            _scales[mount.Index] = scaled = new ScaledMount(mount, source, target);
+        else
+            scaled.Target = target;
+
+        scaled.Apply(actor, rider);
+    }
+
+    private void RestoreScale(Actor actor, MountInstance mount)
+    {
+        if (_scales.Remove(mount.Index, out var scaled) && scaled.Mount == mount)
+            scaled.Scale.Restore(ref actor.AsObject->Scale);
+    }
+
+    private bool TryGetInstance(Actor actor, out MountInstance mount, out ActorIdentifier identifier, out Actor rider)
+    {
+        mount = default;
+        identifier = ActorIdentifier.Invalid;
+        rider = Actor.Null;
+        if (!actor.IsCharacter || actor.IsGPoseOrCutscene)
+            return false;
+
+        identifier = actors.FromObject(actor, out rider, allowPlayerNpc: true, check: true, withoutIndex: false);
+        if (identifier.Type != IdentifierType.Owned || identifier.Kind != ObjectKind.Mount)
+            return false;
+
+        mount = new MountInstance(actor.Index.Index, actor.Address, actor.AsObject->GetGameObjectId().ObjectId,
+            identifier.DataId.Id, identifier.HomeWorld.Id, identifier.PlayerName.ToString());
+        return true;
+    }
+
+    private static bool TrySetModelId(nint address, uint source, uint target)
+    {
+        if (address == nint.Zero)
+            return false;
+
+        var current = (uint*)address;
+        if (*current == target)
+            return true;
+        if (*current != source)
+            return false;
+
+        *current = target;
+        return true;
+    }
+
+    private readonly record struct MountInstance(ushort Index, nint Address, ulong ObjectId, uint SourceMountId, ushort World, string Owner);
+    private readonly record struct RemoteOverride(MountInstance Mount, MountInfo Source, MountInfo Target, uint Key);
+
+    private sealed class ScaledMount(MountInstance mount, MountInfo source, MountInfo target)
+    {
+        public readonly MountInstance Mount = mount;
+        public MountInfo Target = target;
+        public MountScale Scale;
+
+        public void Apply(Actor actor, Actor rider)
+        {
+            if (!MountReplacementApplier.TryGetRiderSkeleton(rider, out var skeleton))
+                return;
+
+            var index = skeleton / 100 - 1;
+            if ((uint)index >= (uint)source.RaceScales.Length || index >= Target.RaceScales.Length)
+                return;
+
+            Scale.Apply(ref actor.AsObject->Scale, source.RaceScales[index], Target.RaceScales[index]);
+        }
+    }
+}

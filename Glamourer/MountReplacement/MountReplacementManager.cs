@@ -14,24 +14,20 @@ namespace Glamourer.MountReplacement;
 public sealed record MountInfo(
     uint Id,
     string Name,
-    uint ModelChara,
     CharacterArmor Head,
     CharacterArmor Body,
     CharacterArmor Legs,
     CharacterArmor Feet,
     byte ExtraSeats,
     bool IsFlying,
+    uint ModelChara,
     ushort Model,
     byte ModelType,
     ushort RideBgmId,
     ushort SoundPack,
     string SummonSound,
     string DismissSound,
-    ushort[] RaceScales)
-{
-    public bool HasEquipment
-        => Head != CharacterArmor.Empty || Body != CharacterArmor.Empty || Legs != CharacterArmor.Empty || Feet != CharacterArmor.Empty;
-}
+    ushort[] RaceScales);
 
 public sealed class MountReplacementRule
 {
@@ -207,10 +203,10 @@ public sealed class MountReplacementManager : ISavable, IService
             if (mount.ModelChara.RowId is 0 || name.Length is 0 || !charas.TryGetRow(mount.ModelChara.RowId, out var chara))
                 continue;
 
-            ret[mount.RowId] = new MountInfo(mount.RowId, name, mount.ModelChara.RowId, ToArmor(mount.EquipHead), ToArmor(mount.EquipBody),
-                ToArmor(mount.EquipLeg), ToArmor(mount.EquipFoot), mount.ExtraSeats, mount.IsFlying is not 0, chara.Model, chara.Type,
-                (ushort)mount.RideBGM.RowId, chara.SEPack, mount.Unknown1.ExtractTextExtended(), mount.Unknown3.ExtractTextExtended(),
-                CreateRaceScales(mount));
+            ret[mount.RowId] = new MountInfo(mount.RowId, name, ToArmor(mount.EquipHead), ToArmor(mount.EquipBody),
+                ToArmor(mount.EquipLeg), ToArmor(mount.EquipFoot), mount.ExtraSeats, mount.IsFlying is not 0,
+                mount.ModelChara.RowId, chara.Model, chara.Type, (ushort)mount.RideBGM.RowId, chara.SEPack,
+                mount.Unknown1.ExtractTextExtended(), mount.Unknown3.ExtractTextExtended(), CreateRaceScales(mount));
         }
 
         return ret;
@@ -218,37 +214,30 @@ public sealed class MountReplacementManager : ISavable, IService
 
     private static ushort[] CreateRaceScales(Lumina.Excel.Sheets.Mount mount)
     {
-        var scales = new ushort[18];
-        Array.Fill(scales, (ushort)100);
         if (!mount.MountCustomize.IsValid)
-            return scales;
+        {
+            var defaults = new ushort[18];
+            Array.Fill(defaults, (ushort)100);
+            return defaults;
+        }
 
         var row = mount.MountCustomize.Value;
-        scales[0]  = Scale(row.HyurMidlanderMaleScale);
-        scales[1]  = Scale(row.HyurMidlanderFemaleScale);
-        scales[2]  = Scale(row.HyurHighlanderMaleScale);
-        scales[3]  = Scale(row.HyurHighlanderFemaleScale);
-        scales[4]  = Scale(row.ElezenMaleScale);
-        scales[5]  = Scale(row.ElezenFemaleScale);
-        scales[6]  = Scale(row.MiqoMaleScale);
-        scales[7]  = Scale(row.MiqoFemaleScale);
-        scales[8]  = Scale(row.RoeMaleScale);
-        scales[9]  = Scale(row.RoeFemaleScale);
-        scales[10] = Scale(row.LalaMaleScale);
-        scales[11] = Scale(row.LalaFemaleScale);
-        scales[12] = Scale(row.AuRaMaleScale);
-        scales[13] = Scale(row.AuRaFemaleScale);
-        scales[14] = Scale(row.HrothgarMaleScale);
-        scales[15] = Scale(row.HrothgarFemaleScale);
-        scales[16] = Scale(row.VieraMaleScale);
-        scales[17] = Scale(row.VieraFemaleScale);
-        return scales;
+        return [
+            Scale(row.HyurMidlanderMaleScale), Scale(row.HyurMidlanderFemaleScale),
+            Scale(row.HyurHighlanderMaleScale), Scale(row.HyurHighlanderFemaleScale),
+            Scale(row.ElezenMaleScale), Scale(row.ElezenFemaleScale),
+            Scale(row.MiqoMaleScale), Scale(row.MiqoFemaleScale),
+            Scale(row.RoeMaleScale), Scale(row.RoeFemaleScale),
+            Scale(row.LalaMaleScale), Scale(row.LalaFemaleScale),
+            Scale(row.AuRaMaleScale), Scale(row.AuRaFemaleScale),
+            Scale(row.HrothgarMaleScale), Scale(row.HrothgarFemaleScale),
+            Scale(row.VieraMaleScale), Scale(row.VieraFemaleScale),
+        ];
+
+        static ushort Scale(ushort value) => value == 0 ? (ushort)100 : value;
     }
 
-    private static ushort Scale(ushort value)
-        => value == 0 ? (ushort)100 : value;
-
-    public static CharacterArmor ToArmor(int value)
+    private static CharacterArmor ToArmor(int value)
     {
         var v = (ulong)(uint)value;
         return Unsafe.As<ulong, CharacterArmor>(ref v);
@@ -321,7 +310,7 @@ public sealed class MountReplacementManager : ISavable, IService
                 _rules.Add(new MountReplacementRule
                 {
                     Source  = source,
-                    Target  = ruleObj.PropertyOrDefault("Target"u8,  0u),
+                    Target  = ruleObj.PropertyOrDefault("Target"u8, 0u),
                     Enabled = ruleObj.PropertyOrDefault("Enabled"u8, true),
                 });
             }
