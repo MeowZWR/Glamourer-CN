@@ -20,7 +20,7 @@ public sealed class MountReplacementTab : ITab<MainTabType>
         _manager     = manager;
         _applier     = applier;
         _config      = config;
-        _sourceCombo = new MountCombo(manager, MountCombo.AnyLabel);
+        _sourceCombo = new MountCombo(manager, MountCombo.NewSourceLabel);
         _targetCombo = new MountCombo(manager, MountCombo.UnsetLabel);
     }
 
@@ -40,9 +40,12 @@ public sealed class MountReplacementTab : ITab<MainTabType>
             _manager.SetEnabled(enabled);
         Im.Line.Same();
         LunaStyle.DrawAlignedHelpMarker(
-            "坐骑外观、尺寸和本体动作跟随目标坐骑。双方使用支持坐骑同步的 Glamourer 时，Lightless 可同步替换。所选坐骑的规则优先于「任意坐骑」。"u8);
+            "坐骑外观、尺寸和本体动作跟随目标坐骑。双方使用支持坐骑同步的 Glamourer 时，Lightless 可同步替换。"u8);
         if (_applier.ActiveStatus is { } status)
-            Im.TextWrapped(status);
+        {
+            Im.Line.Same();
+            Im.Text($"{status}");
+        }
         Im.Separator();
 
         using var table = Im.Table.Begin("MountReplacementTable"u8, 4, TableFlags.RowBackground | TableFlags.ScrollY);
@@ -58,7 +61,7 @@ public sealed class MountReplacementTab : ITab<MainTabType>
 
         table.NextColumn();
         table.NextColumn();
-        if (_sourceCombo.Draw("##newSource"u8, 0, Im.ContentRegion.Available.X, out var newSource, _manager.HasSource,
+        if (_sourceCombo.Draw("##newSource"u8, 0, Im.ContentRegion.Available.X, out var newSource, id => HideSource(id, 0),
                 MountCombo.NewSourceLabel))
             _endAction = () => _manager.AddRule(newSource);
         table.DrawFrameColumn("选择原坐骑以添加新规则"u8);
@@ -85,12 +88,12 @@ public sealed class MountReplacementTab : ITab<MainTabType>
 
         table.NextColumn();
         if (_sourceCombo.Draw("##source"u8, rule.Source, Im.ContentRegion.Available.X, out var newSource,
-                id => id != rule.Source && _manager.HasSource(id)))
+                id => HideSource(id, rule.Source)))
             _manager.ChangeSource(rule, newSource);
 
         table.NextColumn();
         if (_targetCombo.Draw("##target"u8, rule.Target, Im.ContentRegion.Available.X, out var newTarget,
-                id => id is not 0 && id == rule.Source))
+                id => !MountModelState.ShowAsTarget(_manager.Mounts, rule.Source, id)))
             _manager.ChangeTarget(rule, newTarget);
 
         table.NextColumn();
@@ -111,14 +114,28 @@ public sealed class MountReplacementTab : ITab<MainTabType>
             Im.Tooltip.OnHover(warning);
     }
 
+    private bool HideSource(uint id, uint current)
+        => id is 0
+         || !(_manager.Mounts.TryGetValue(id, out var mount) && mount.Obtainable)
+         || id != current && _manager.HasSource(id);
+
     private StringU8 Warning(MountReplacementRule rule)
     {
-        if (!_manager.Mounts.TryGetValue(rule.Source, out var source) || !_manager.Mounts.TryGetValue(rule.Target, out var target))
+        if (!_manager.Mounts.TryGetValue(rule.Source, out var source))
             return StringU8.Empty;
 
-        if (source.Id == target.Id)
-            return new StringU8("原坐骑与目标坐骑相同。"u8);
+        if (_manager.Mounts.TryGetValue(rule.Target, out var target))
+        {
+            if (source.Id == target.Id)
+                return new StringU8("原坐骑与目标坐骑相同。"u8);
 
-        return MountModelState.CompatibilityIssue(source, target) is { } error ? new StringPair(error).Utf8 : StringU8.Empty;
+            if (MountModelState.CompatibilityIssue(source, target) is { } error)
+                return new StringPair(error).Utf8;
+        }
+
+        if (source.ExtraSeats != 0)
+            return new StringU8("只会将乘客位置挪过去，乘客动作仍然是原坐骑姿势。"u8);
+
+        return StringU8.Empty;
     }
 }

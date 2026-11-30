@@ -16,6 +16,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
 {
     private const int    TemporaryModPriority = 99;
     private const string TemporaryModTag      = "GlamourerMountReplacement";
+    private const string BoardSoundTag        = "GlamourerMountBoardSounds";
     private const string BasePap              = "mount.pap";
 
     private const string SetRideBgmSig =
@@ -46,7 +47,11 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
 
     private readonly Dictionary<(byte Type, ushort Model), HashSet<string>> _riderPaps = [];
     private readonly HashSet<Guid> _installedCollections = [];
+    private readonly Dictionary<Guid, Dictionary<string, string>> _installedSwaps = [];
+    private readonly Dictionary<string, string> _boardSounds = new(StringComparer.OrdinalIgnoreCase);
     private readonly PapLoadTable? _papLoadTable;
+    private Guid _boardCollection;
+    private bool _boardSoundsApplied;
 
     private (uint Source, uint Target, Guid Collection, ushort Skeleton) _request;
     private uint _appliedTarget;
@@ -95,6 +100,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         _penumbraInitialized.Dispose();
         _modSettingChanged.Dispose();
         ClearSwaps();
+        ClearBoardSounds();
         _models.RestoreAll();
         if (_appliedTarget != 0 && TryGetCurrentMount(out var mount, out _))
             _penumbra.Redraw(mount.Index.Index);
@@ -106,14 +112,14 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         var identifier = actor.GetIdentifier(_actors);
         if (!_manager.IsLocalPlayerMount(identifier))
         {
-            _models.ApplyRemoteOnCreation(actor, args.ModelId);
+            _models.ApplyRemoteOnCreation(actor, args.ModelId, args.EquipData);
             return;
         }
 
         // Penumbra has selected the collection and has yet to request the draw object's resources.
         UpdateReplacement(identifier.DataId.Id, args.CollectionId);
         var target = _manager.Mounts.GetValueOrDefault(_appliedTarget);
-        if (!_models.ApplyLocalOnCreation(actor, args.ModelId, target) && target != null)
+        if (!_models.ApplyLocalOnCreation(actor, args.ModelId, args.EquipData, target) && target != null)
             ActiveStatus = $"无法应用 {target.Name} 的模型 ID。游戏创建坐骑时传入了意外的模型 ID。";
     }
 
@@ -163,6 +169,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         _models.Prune();
         var refresh = _modSwapsDirty;
         _modSwapsDirty = false;
+        UpdateBoardSounds(refresh);
 
         if (!_manager.Enabled && _request.Source == 0 && !refresh)
             return;
@@ -192,7 +199,13 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
             var collection = _manager.Enabled && _penumbra.Available
                 ? _penumbra.Collections.ObjectCollectionId(mount.Index.Index).Identifier
                 : Guid.Empty;
+            TryGetPlayerSkeleton(out var skeleton);
+            var configuredTarget = mountId != 0 && _manager.TryGetTarget(mountId, out var match) ? match.Id : 0;
+            var stateChanged = _request != (mountId, configuredTarget, collection, skeleton);
             if (!UpdateReplacement(mountId, collection, force))
+                return;
+
+            if (!stateChanged)
                 return;
 
             _penumbra.Redraw(mount.Index.Index);
@@ -230,12 +243,34 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         if (!force && _request == request)
             return false;
 
+        var playerPaths      = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var sounds           = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var playerCollection = Guid.Empty;
+        if (target != null && _penumbra.Available && _manager.Mounts.TryGetValue(mountId, out var source)
+         && MountModelState.CompatibilityIssue(source, target) == null)
+        {
+            playerCollection = _penumbra.Collections.PlayerCollectionId.Identifier;
+            if (playerCollection != Guid.Empty && mountCollection != Guid.Empty)
+            {
+                AddRiderAnimationSwaps(playerPaths, source, target, skeleton);
+                foreach (var (path, destination) in playerPaths.ToArray())
+                    playerPaths[path] = ResolvePathInCollection(playerCollection, destination);
+
+                AddSoundSwaps(sounds, source, target);
+                foreach (var (path, destination) in sounds)
+                    playerPaths[path] = destination;
+            }
+        }
+
+        if (_request == request && InstalledUnchanged(mountCollection, sounds, playerCollection, playerPaths))
+            return false;
+
         _request = request;
         var hadReplacement = _appliedTarget != 0;
         _appliedTarget = 0;
         ActiveStatus = null;
         ClearSwaps();
-        if (target == null || !_manager.Mounts.TryGetValue(mountId, out var source))
+        if (target == null || !_manager.Mounts.TryGetValue(mountId, out source))
             return hadReplacement;
 
         if (MountModelState.CompatibilityIssue(source, target) is { } issue)
@@ -260,22 +295,11 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
 
         try
         {
-            var playerCollection = _penumbra.Collections.PlayerCollectionId.Identifier;
             if (playerCollection == Guid.Empty || mountCollection == Guid.Empty)
             {
                 ActiveStatus += "。无法取得骑手姿势和音效使用的 Penumbra 集合。";
                 return true;
             }
-
-            var playerPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            AddRiderAnimationSwaps(playerPaths, source, target, skeleton);
-            foreach (var (path, destination) in playerPaths.ToArray())
-                playerPaths[path] = ResolvePathInCollection(playerCollection, destination);
-
-            var sounds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            AddSoundSwaps(sounds, source, target);
-            foreach (var (path, destination) in sounds)
-                playerPaths[path] = destination;
 
             if ((mountCollection == playerCollection || InstallSwaps(mountCollection, sounds))
              && InstallSwaps(playerCollection, playerPaths))
@@ -379,9 +403,105 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
     {
         if (source.SoundPack != 0 && target.SoundPack != 0 && source.SoundPack != target.SoundPack)
             AddSoundFile(swaps, $"sound/battle/mon/{source.SoundPack}.scd", $"sound/battle/mon/{target.SoundPack}.scd");
+    }
 
-        AddBoardSound(swaps, source.SummonSound, target.SummonSound);
-        AddBoardSound(swaps, source.DismissSound, target.DismissSound);
+    private void UpdateBoardSounds(bool retry)
+    {
+        var collection = PlayerSoundCollection();
+        var swaps      = BuildBoardSounds();
+        if (collection == _boardCollection && SameSwaps(_boardSounds, swaps))
+        {
+            if (_boardSoundsApplied || !retry || swaps.Count == 0)
+                return;
+
+            _boardSoundsApplied = TryAddTemporary(BoardSoundTag, collection, swaps);
+            return;
+        }
+
+        ClearBoardSounds();
+        if (collection == Guid.Empty)
+            return;
+
+        _boardCollection = collection;
+        foreach (var (path, destination) in swaps)
+            _boardSounds[path] = destination;
+        if (swaps.Count == 0)
+        {
+            _boardSoundsApplied = true;
+            return;
+        }
+
+        _boardSoundsApplied = TryAddTemporary(BoardSoundTag, collection, swaps);
+    }
+
+    private Dictionary<string, string> BuildBoardSounds()
+    {
+        var swaps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!_manager.Enabled || !_penumbra.Available)
+            return swaps;
+
+        foreach (var rule in _manager.Rules)
+        {
+            if (!rule.Enabled || rule.Source == 0 || rule.Target == 0)
+                continue;
+            if (!_manager.Mounts.TryGetValue(rule.Source, out var source)
+             || !_manager.Mounts.TryGetValue(rule.Target, out var target))
+                continue;
+
+            AddBoardSound(swaps, source.SummonSound, target.SummonSound);
+            AddBoardSound(swaps, source.DismissSound, target.DismissSound);
+        }
+
+        return swaps;
+    }
+
+    private Guid PlayerSoundCollection()
+    {
+        if (!_penumbra.Available)
+            return Guid.Empty;
+
+        var player = _objects.Player;
+        if (player.Valid)
+        {
+            var id = _penumbra.Collections.ObjectCollectionId(player.Index.Index).Identifier;
+            if (id != Guid.Empty)
+                return id;
+        }
+
+        return _penumbra.Collections.PlayerCollectionId.Identifier;
+    }
+
+    private void ClearBoardSounds()
+    {
+        if (_boardCollection != Guid.Empty)
+        {
+            try
+            {
+                _removeTemporaryMod.Invoke(BoardSoundTag, _boardCollection, TemporaryModPriority);
+            }
+            catch (Exception e)
+            {
+                Glamourer.Log.Warning($"[MountReplacement] Failed to remove summon and dismiss sounds: {e.Message}");
+            }
+        }
+
+        _boardCollection    = Guid.Empty;
+        _boardSoundsApplied = false;
+        _boardSounds.Clear();
+    }
+
+    private static bool SameSwaps(Dictionary<string, string> left, Dictionary<string, string> right)
+    {
+        if (left.Count != right.Count)
+            return false;
+
+        foreach (var (path, destination) in left)
+        {
+            if (!right.TryGetValue(path, out var other) || !destination.Equals(other, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        return true;
     }
 
     private void AddBoardSound(Dictionary<string, string> swaps, string source, string target)
@@ -431,22 +551,55 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         return path.Equals(normalized, StringComparison.OrdinalIgnoreCase) ? path : resolved;
     }
 
+    private bool TryAddTemporary(string tag, Guid collection, Dictionary<string, string> swaps)
+    {
+        var result = _addTemporaryMod.Invoke(tag, collection, swaps, string.Empty, TemporaryModPriority);
+        if (result == PenumbraApiEc.Success)
+            return true;
+
+        Glamourer.Log.Warning($"[MountReplacement] Failed to register mount resources: {result}.");
+        return false;
+    }
+
     private bool InstallSwaps(Guid collection, Dictionary<string, string> swaps)
     {
         if (swaps.Count == 0)
             return true;
 
-        var result = _addTemporaryMod.Invoke(TemporaryModTag, collection, swaps, string.Empty, TemporaryModPriority);
-        if (result != PenumbraApiEc.Success)
-        {
-            Glamourer.Log.Warning($"[MountReplacement] Failed to register rider and sound swaps: {result}.");
+        if (!TryAddTemporary(TemporaryModTag, collection, swaps))
             return false;
-        }
 
         _installedCollections.Add(collection);
+        _installedSwaps[collection] = swaps;
         Glamourer.Log.Debug($"[MountReplacement] Registered {swaps.Count} rider and sound swaps for {collection}.");
         return true;
     }
+
+    private bool InstalledUnchanged(Guid mountCollection, Dictionary<string, string> sounds, Guid playerCollection,
+        Dictionary<string, string> playerPaths)
+    {
+        var expected = 0;
+        if (playerPaths.Count != 0)
+        {
+            if (!InstalledEquals(playerCollection, playerPaths))
+                return false;
+
+            ++expected;
+        }
+
+        if (mountCollection != playerCollection && sounds.Count != 0)
+        {
+            if (!InstalledEquals(mountCollection, sounds))
+                return false;
+
+            ++expected;
+        }
+
+        return _installedSwaps.Count == expected;
+    }
+
+    private bool InstalledEquals(Guid collection, Dictionary<string, string> swaps)
+        => _installedSwaps.TryGetValue(collection, out var installed) && SameSwaps(installed, swaps);
 
     private void ClearSwaps()
     {
@@ -456,7 +609,10 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
             {
                 var result = _removeTemporaryMod.Invoke(TemporaryModTag, collection, TemporaryModPriority);
                 if (result is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged or PenumbraApiEc.CollectionMissing)
+                {
                     _installedCollections.Remove(collection);
+                    _installedSwaps.Remove(collection);
+                }
                 else
                     Glamourer.Log.Warning($"[MountReplacement] Failed to remove mount resources: {result}.");
             }

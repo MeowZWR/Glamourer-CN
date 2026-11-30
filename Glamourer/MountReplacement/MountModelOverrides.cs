@@ -5,6 +5,7 @@ using Luna;
 using Penumbra.GameData.Actors;
 using Penumbra.GameData.Enums;
 using Penumbra.GameData.Interop;
+using Penumbra.GameData.Structs;
 
 namespace Glamourer.MountReplacement;
 
@@ -32,7 +33,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
         }
     }
 
-    internal bool ApplyLocalOnCreation(Actor actor, nint modelId, MountInfo? target)
+    internal bool ApplyLocalOnCreation(Actor actor, nint modelId, nint equipData, MountInfo? target)
     {
         if (!TryGetInstance(actor, out var mount, out var identifier, out var rider) || !manager.IsLocalPlayerMount(identifier))
             return false;
@@ -44,7 +45,10 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
         {
             accepted = TrySetModelId(modelId, source.ModelChara, target.ModelChara);
             if (accepted)
+            {
+                ApplyEquipment(equipData, target);
                 applied = (mount, new MountModelState(source.Id, target.Id, target.ModelChara));
+            }
         }
 
         lock (_lock)
@@ -124,7 +128,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
         return true;
     }
 
-    internal void ApplyRemoteOnCreation(Actor actor, nint modelId)
+    internal void ApplyRemoteOnCreation(Actor actor, nint modelId, nint equipData)
     {
         lock (_lock)
         {
@@ -133,9 +137,14 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
                 return;
 
             if (TrySetModelId(modelId, applied.Source.ModelChara, applied.Target.ModelChara))
+            {
+                ApplyEquipment(equipData, applied.Target);
                 ApplyScale(actor, mount, rider, applied.Source, applied.Target);
+            }
             else
+            {
                 RestoreScale(actor, mount);
+            }
         }
     }
 
@@ -221,6 +230,18 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
         mount = new MountInstance(actor.Index.Index, actor.Address, actor.AsObject->GetGameObjectId().ObjectId,
             identifier.DataId.Id, identifier.HomeWorld.Id, identifier.PlayerName.ToString());
         return true;
+    }
+
+    private static void ApplyEquipment(nint equipData, MountInfo target)
+    {
+        if (equipData == nint.Zero)
+            return;
+
+        var equip = (CharacterArmor*)equipData;
+        equip[(int)HumanSlot.Head] = target.Head;
+        equip[(int)HumanSlot.Body] = target.Body;
+        equip[(int)HumanSlot.Legs] = target.Legs;
+        equip[(int)HumanSlot.Feet] = target.Feet;
     }
 
     private static bool TrySetModelId(nint address, uint source, uint target)

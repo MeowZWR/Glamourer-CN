@@ -27,6 +27,7 @@ public sealed record MountInfo(
     ushort SoundPack,
     string SummonSound,
     string DismissSound,
+    bool Obtainable,
     ushort[] RaceScales);
 
 public sealed class MountReplacementRule
@@ -85,8 +86,7 @@ public sealed class MountReplacementManager : ISavable, IService
         if (!Enabled)
             return false;
 
-        var rule = _rules.FirstOrDefault(r => r.Enabled && r.Target is not 0 && r.Source == source)
-         ?? _rules.FirstOrDefault(r => r.Enabled && r.Target is not 0 && r.Source is 0);
+        var rule = _rules.FirstOrDefault(r => r.Enabled && r.Target is not 0 && r.Source == source);
         return rule is not null && rule.Target != source && Mounts.TryGetValue(rule.Target, out target);
     }
 
@@ -95,6 +95,9 @@ public sealed class MountReplacementManager : ISavable, IService
 
     public bool HasSource(uint source)
         => _rules.Any(r => r.Source == source);
+
+    private bool BlockedSource(uint source)
+        => source is 0 || HasSource(source);
 
     public bool IsFavorite(uint mount)
         => _favorites.Contains(mount);
@@ -111,7 +114,7 @@ public sealed class MountReplacementManager : ISavable, IService
 
     public void SetTarget(uint source, uint target)
     {
-        if (target is not 0 && target == source)
+        if (source is 0 || target is not 0 && target == source)
             return;
 
         var rule = _rules.FirstOrDefault(r => r.Source == source);
@@ -144,7 +147,7 @@ public sealed class MountReplacementManager : ISavable, IService
 
     public void AddRule(uint source)
     {
-        if (HasSource(source))
+        if (BlockedSource(source))
             return;
 
         _rules.Add(new MountReplacementRule { Source = source });
@@ -162,7 +165,7 @@ public sealed class MountReplacementManager : ISavable, IService
 
     public void ChangeSource(MountReplacementRule rule, uint source)
     {
-        if (rule.Source == source || HasSource(source))
+        if (BlockedSource(source))
             return;
 
         rule.Source = source;
@@ -206,7 +209,8 @@ public sealed class MountReplacementManager : ISavable, IService
             ret[mount.RowId] = new MountInfo(mount.RowId, name, ToArmor(mount.EquipHead), ToArmor(mount.EquipBody),
                 ToArmor(mount.EquipLeg), ToArmor(mount.EquipFoot), mount.ExtraSeats, mount.IsFlying is not 0,
                 mount.ModelChara.RowId, chara.Model, chara.Type, (ushort)mount.RideBGM.RowId, chara.SEPack,
-                mount.Unknown1.ExtractTextExtended(), mount.Unknown3.ExtractTextExtended(), CreateRaceScales(mount));
+                mount.Unknown1.ExtractTextExtended(), mount.Unknown3.ExtractTextExtended(), mount.Icon != 0,
+                CreateRaceScales(mount));
         }
 
         return ret;
@@ -304,7 +308,7 @@ public sealed class MountReplacementManager : ISavable, IService
                     continue;
 
                 var source = ruleObj.PropertyOrDefault("Source"u8, 0u);
-                if (HasSource(source))
+                if (BlockedSource(source))
                     continue;
 
                 _rules.Add(new MountReplacementRule
