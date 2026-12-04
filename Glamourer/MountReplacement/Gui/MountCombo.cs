@@ -162,10 +162,11 @@ public sealed class MountCombo(MountReplacementManager manager, string firstLabe
             if (delta is 0)
                 return false;
 
-            var index = CurrentFilteredSelectionIndex;
+            var index     = CurrentFilteredSelectionIndex;
+            var direction = -Math.Sign(delta);
             for (var step = 0; step < Math.Abs(delta); ++step)
             {
-                var next = NextSelectable(index, Math.Sign(delta));
+                var next = NextSelectable(index, direction);
                 if (next < 0)
                     break;
 
