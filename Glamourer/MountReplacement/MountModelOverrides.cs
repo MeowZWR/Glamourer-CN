@@ -6,6 +6,7 @@ using Penumbra.GameData.Actors;
 using Penumbra.GameData.Enums;
 using Penumbra.GameData.Interop;
 using Penumbra.GameData.Structs;
+using ModelType = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase.ModelType;
 
 namespace Glamourer.MountReplacement;
 
@@ -234,7 +235,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
 
     private static void ApplyEquipment(nint equipData, MountInfo target)
     {
-        if (equipData == nint.Zero)
+        if (equipData == nint.Zero || (ModelType)target.ModelType != ModelType.DemiHuman)
             return;
 
         var equip = (CharacterArmor*)equipData;
