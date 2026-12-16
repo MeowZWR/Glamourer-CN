@@ -104,13 +104,16 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         ClearSwaps();
         ClearBoardSounds();
         _models.RestoreAll();
-        if (_appliedTarget != 0 && TryGetCurrentMount(out var mount, out _))
-            _penumbra.Redraw(mount.Index.Index);
+        if (_appliedTarget != 0 && TryGetCurrentMount(out var mount, out var identifier, out _))
+            RedrawMount(identifier, mount);
     }
 
     private void OnCreatingCharacterBase(in CreatingCharacterBaseArguments args)
     {
         Actor actor = args.GameObject;
+        if (actor.IsGPoseOrCutscene && !_objects.IsInGPose)
+            return;
+
         var identifier = actor.GetIdentifier(_actors);
         if (!_manager.IsLocalPlayerMount(identifier))
         {
@@ -180,7 +183,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         if (!_manager.Enabled && _request.Source == 0 && !refresh)
             return;
 
-        if (!TryGetCurrentMount(out _, out var mountId))
+        if (!TryGetCurrentMount(out _, out _, out var mountId))
         {
             if (_request.Source != 0 || (refresh && _installedCollections.Count > 0))
                 UpdateReplacement(0, Guid.Empty, force: refresh);
@@ -194,7 +197,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
 
     private void RefreshCurrentMount(bool force)
     {
-        if (!TryGetCurrentMount(out var mount, out var mountId))
+        if (!TryGetCurrentMount(out var mount, out var identifier, out var mountId))
         {
             UpdateReplacement(0, Guid.Empty);
             return;
@@ -214,10 +217,8 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
             if (!stateChanged)
                 return;
 
-            _penumbra.Redraw(mount.Index.Index);
-            var player = _objects.Player;
-            if (player.Valid)
-                _penumbra.Redraw(player.Index.Index);
+            RedrawMount(identifier, mount);
+            RedrawLocalPlayer();
         }
         catch (Exception e)
         {
@@ -225,19 +226,70 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
         }
     }
 
-    private bool TryGetCurrentMount(out Actor mount, out uint mountId)
+    private bool TryGetCurrentMount(out Actor mount, out ActorIdentifier identifier, out uint mountId)
     {
-        mount   = _objects.Objects[1];
-        mountId = 0;
+        if (TryGetMountActor(_objects.Objects[1], out mount, out identifier, out mountId))
+            return true;
+
+        if (_objects.IsInGPose && _objects.GPosePlayer.Valid
+         && TryGetMountActor(_objects.Objects[_objects.GPosePlayer.Index.Index + 1], out mount, out identifier, out mountId))
+            return true;
+
+        mount      = Actor.Null;
+        identifier = ActorIdentifier.Invalid;
+        mountId    = 0;
+        return false;
+    }
+
+    private bool TryGetMountActor(Actor candidate, out Actor mount, out ActorIdentifier identifier, out uint mountId)
+    {
+        mount      = candidate;
+        identifier = ActorIdentifier.Invalid;
+        mountId    = 0;
         if (!mount.Valid)
             return false;
 
-        var identifier = mount.GetIdentifier(_actors);
+        identifier = mount.GetIdentifier(_actors);
         if (!_manager.IsLocalPlayerMount(identifier))
             return false;
 
         mountId = identifier.DataId.Id;
         return true;
+    }
+
+    private void RedrawMount(in ActorIdentifier identifier, Actor fallback)
+    {
+        if (!_objects.IsInGPose)
+        {
+            _penumbra.Redraw(fallback.Index.Index);
+            return;
+        }
+
+        if (_objects.TryGetValue(identifier, out var data) && data.Objects.Count > 0)
+        {
+            foreach (var actor in data.Objects)
+                _penumbra.Redraw(actor.Index.Index, actor.IsGPoseOrCutscene ? RedrawType.Redraw : RedrawType.AfterGPose);
+            return;
+        }
+
+        _penumbra.Redraw(fallback.Index.Index, fallback.IsGPoseOrCutscene ? RedrawType.Redraw : RedrawType.AfterGPose);
+    }
+
+    private void RedrawLocalPlayer()
+    {
+        var player = _objects.Player;
+        if (!_objects.IsInGPose)
+        {
+            if (player.Valid)
+                _penumbra.Redraw(player.Index.Index);
+            return;
+        }
+
+        var gPosePlayer = _objects.GPosePlayer;
+        if (gPosePlayer.Valid)
+            _penumbra.Redraw(gPosePlayer.Index.Index, RedrawType.Redraw);
+        if (player.Valid)
+            _penumbra.Redraw(player.Index.Index, RedrawType.AfterGPose);
     }
 
     private bool UpdateReplacement(uint mountId, Guid mountCollection, bool force = false)
@@ -415,7 +467,7 @@ public sealed unsafe class MountReplacementApplier : IRequiredService, IDisposab
     }
 
     private bool TryGetPlayerSkeleton(out ushort skeleton)
-        => TryGetRiderSkeleton(_objects.Player, out skeleton);
+        => TryGetRiderSkeleton(_objects.IsInGPose && _objects.GPosePlayer.Valid ? _objects.GPosePlayer : _objects.Player, out skeleton);
 
     internal static bool TryGetRiderSkeleton(Actor rider, out ushort skeleton)
     {

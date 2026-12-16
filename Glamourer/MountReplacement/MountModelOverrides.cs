@@ -2,6 +2,7 @@ using Dalamud.Game.ClientState.Objects.Enums;
 using Glamourer.Api.Enums;
 using Glamourer.Interop.Penumbra;
 using Luna;
+using Penumbra.Api.Enums;
 using Penumbra.GameData.Actors;
 using Penumbra.GameData.Enums;
 using Penumbra.GameData.Interop;
@@ -36,7 +37,8 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
 
     internal bool ApplyLocalOnCreation(Actor actor, nint modelId, nint equipData, MountInfo? target)
     {
-        if (!TryGetInstance(actor, out var mount, out var identifier, out var rider) || !manager.IsLocalPlayerMount(identifier))
+        if (!TryGetInstance(actor, out var mount, out var identifier, out var rider, allowGPose: true)
+         || !manager.IsLocalPlayerMount(identifier))
             return false;
 
         (MountInstance Mount, MountModelState State)? applied = null;
@@ -59,7 +61,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
             else
                 RestoreScale(actor, mount);
 
-            if (_local == applied)
+            if (actor.IsGPoseOrCutscene || _local == applied)
                 return accepted;
 
             _local = applied;
@@ -107,13 +109,13 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
             _remote[mount.Index] = next;
         }
 
-        penumbra.Redraw(mount.Index);
+        RedrawMount(identifier, mount.Index);
         return GlamourerApiEc.Success;
     }
 
     internal bool ClearRemote(Actor actor, uint key)
     {
-        if (!TryGetInstance(actor, out var mount, out _, out _))
+        if (!TryGetInstance(actor, out var mount, out var identifier, out _))
             return false;
 
         lock (_lock)
@@ -125,7 +127,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
             RestoreScale(actor, mount);
         }
 
-        penumbra.Redraw(mount.Index);
+        RedrawMount(identifier, mount.Index);
         return true;
     }
 
@@ -133,8 +135,9 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
     {
         lock (_lock)
         {
-            if (_remote.Count == 0 || !_remote.TryGetValue(actor.Index.Index, out var applied)
-             || !TryGetInstance(actor, out var mount, out _, out var rider) || applied.Mount != mount)
+            if (_remote.Count == 0
+             || !TryGetInstance(actor, out var mount, out _, out var rider, allowGPose: true)
+             || !TryFindRemote(actor, mount, out var applied))
                 return;
 
             if (TrySetModelId(modelId, applied.Source.ModelChara, applied.Target.ModelChara))
@@ -166,7 +169,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
             foreach (var (index, scaled) in _scales)
             {
                 var actor = objects.Objects[index];
-                if (!TryGetInstance(actor, out var mount, out _, out var rider) || scaled.Mount != mount)
+                if (!TryGetInstance(actor, out var mount, out _, out var rider, allowGPose: true) || scaled.Mount != mount)
                     _scales.Remove(index);
                 else
                     scaled.Apply(actor, rider);
@@ -186,7 +189,7 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
             foreach (var (index, scaled) in _scales)
             {
                 var actor = objects.Objects[index];
-                if (TryGetInstance(actor, out var mount, out _, out _) && mount == scaled.Mount)
+                if (TryGetInstance(actor, out var mount, out _, out _, allowGPose: true) && mount == scaled.Mount)
                     scaled.Scale.Restore(ref actor.AsObject->Scale);
             }
 
@@ -195,8 +198,8 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
 
         foreach (var applied in active)
         {
-            if (TryGetInstance(objects.Objects[applied.Mount.Index], out var mount, out _, out _) && mount == applied.Mount)
-                penumbra.Redraw(mount.Index);
+            if (TryGetInstance(objects.Objects[applied.Mount.Index], out var mount, out var identifier, out _) && mount == applied.Mount)
+                RedrawMount(identifier, mount.Index);
         }
     }
 
@@ -216,21 +219,65 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
             scaled.Scale.Restore(ref actor.AsObject->Scale);
     }
 
-    private bool TryGetInstance(Actor actor, out MountInstance mount, out ActorIdentifier identifier, out Actor rider)
+    private bool TryGetInstance(Actor actor, out MountInstance mount, out ActorIdentifier identifier, out Actor rider,
+        bool allowGPose = false)
     {
         mount = default;
         identifier = ActorIdentifier.Invalid;
         rider = Actor.Null;
-        if (!actor.IsCharacter || actor.IsGPoseOrCutscene)
+        if (!actor.IsCharacter || (actor.IsGPoseOrCutscene && (!allowGPose || !objects.IsInGPose)))
             return false;
 
         identifier = actors.FromObject(actor, out rider, allowPlayerNpc: true, check: true, withoutIndex: false);
         if (identifier.Type != IdentifierType.Owned || identifier.Kind != ObjectKind.Mount)
             return false;
 
+        if (actor.IsGPoseOrCutscene)
+        {
+            var gPoseRider = objects.Objects[actor.Index.Index - 1];
+            if (gPoseRider.IsCharacter)
+                rider = gPoseRider;
+        }
+
         mount = new MountInstance(actor.Index.Index, actor.Address, actor.AsObject->GetGameObjectId().ObjectId,
             identifier.DataId.Id, identifier.HomeWorld.Id, identifier.PlayerName.ToString());
         return true;
+    }
+
+    private bool TryFindRemote(Actor actor, in MountInstance mount, out RemoteOverride applied)
+    {
+        if (!actor.IsGPoseOrCutscene)
+            return _remote.TryGetValue(actor.Index.Index, out applied) && applied.Mount == mount;
+
+        foreach (var candidate in _remote.Values)
+        {
+            if (candidate.Mount.SameIdentity(mount))
+            {
+                applied = candidate;
+                return true;
+            }
+        }
+
+        applied = default;
+        return false;
+    }
+
+    private void RedrawMount(in ActorIdentifier identifier, ushort fallbackIndex)
+    {
+        if (!objects.IsInGPose)
+        {
+            penumbra.Redraw(fallbackIndex);
+            return;
+        }
+
+        if (objects.TryGetValue(identifier, out var data) && data.Objects.Count > 0)
+        {
+            foreach (var obj in data.Objects)
+                penumbra.Redraw(obj.Index.Index, obj.IsGPoseOrCutscene ? RedrawType.Redraw : RedrawType.AfterGPose);
+            return;
+        }
+
+        penumbra.Redraw(fallbackIndex, RedrawType.AfterGPose);
     }
 
     private static void ApplyEquipment(nint equipData, MountInfo target)
@@ -260,7 +307,11 @@ public sealed unsafe class MountModelOverrides(MountReplacementManager manager, 
         return true;
     }
 
-    private readonly record struct MountInstance(ushort Index, nint Address, ulong ObjectId, uint SourceMountId, ushort World, string Owner);
+    private readonly record struct MountInstance(ushort Index, nint Address, ulong ObjectId, uint SourceMountId, ushort World, string Owner)
+    {
+        public bool SameIdentity(in MountInstance other)
+            => SourceMountId == other.SourceMountId && World == other.World && Owner == other.Owner;
+    }
     private readonly record struct RemoteOverride(MountInstance Mount, MountInfo Source, MountInfo Target, uint Key);
 
     private sealed class ScaledMount(MountInstance mount, MountInfo source, MountInfo target)
