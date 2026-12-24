@@ -6,6 +6,7 @@ using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using Glamourer.State;
 using Luna;
 using Penumbra.GameData.Actors;
+using Penumbra.GameData.DataContainers;
 using Penumbra.GameData.Enums;
 using Character = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
 using CustomizeIndex = Dalamud.Game.ClientState.Objects.Enums.CustomizeIndex;
@@ -14,23 +15,29 @@ namespace Glamourer.Interop;
 
 public sealed unsafe class ScalingService : IDisposable, IRequiredService
 {
-    private readonly HookManager  _hooks;
-    private readonly ActorManager _actors;
-    private readonly StateManager _state;
+    private readonly HookManager     _hooks;
+    private readonly ActorManager    _actors;
+    private readonly StateManager    _state;
+    private readonly HumanModelList  _humans;
+    private readonly EnableDrawEvent _enableDraw;
 
-    public ScalingService(StateManager state, ActorManager actors, HookManager hooks)
+    public ScalingService(StateManager state, ActorManager actors, HumanModelList humans, HookManager hooks, EnableDrawEvent enableDraw)
     {
-        _state  = state;
-        _actors = actors;
-        _hooks  = hooks;
-        _setupMountHook = _hooks.CreateHook<SetupMount>("SetupMount", (nint)MountContainer.MemberFunctionPointers.SetupMount, SetupMountDetour, true)!;
-        _calculateHeightHook = _hooks.CreateHook<CalculateHeight>("CalculateHeight", (nint)ModelContainer.MemberFunctionPointers.CalculateHeight, CalculateHeightDetour, true)!;
-        _placeMinionHook = _hooks.CreateHook<PlaceMinion>("PlaceMinion", (nint)Companion.MemberFunctionPointers.PlaceCompanion, PlaceMinionDetour, true)!;
+        _state      = state;
+        _actors     = actors;
+        _humans     = humans;
+        _hooks      = hooks;
+        _enableDraw = enableDraw;
+        _setupMountHook = OptionalHooks.Address<SetupMount>(_hooks, "SetupMount", static () => (nint)MountContainer.MemberFunctionPointers.SetupMount, SetupMountDetour);
+        _calculateHeightHook = OptionalHooks.Address<CalculateHeight>(_hooks, "CalculateHeight", static () => (nint)ModelContainer.MemberFunctionPointers.CalculateHeight, CalculateHeightDetour);
+        _placeMinionHook = OptionalHooks.Address<PlaceMinion>(_hooks, "PlaceMinion", static () => (nint)Companion.MemberFunctionPointers.PlaceCompanion, PlaceMinionDetour);
         _updateOrnamentHook = _hooks.CreateHook<UpdateOrnament>("UpdTateOrnament", Sigs.UpdateOrnament, UpdateOrnamentDetour, true)!;
+        _enableDraw.Subscribe(OnEnableDraw, EnableDrawEvent.Priority.ScalingService);
     }
 
     public void Dispose()
     {
+        _enableDraw.Unsubscribe(OnEnableDraw);
         _hooks.DisposeHook("SetupMount");
         _hooks.DisposeHook("CalculateHeight");
         _hooks.DisposeHook("PlaceMinion");
@@ -42,10 +49,10 @@ public sealed unsafe class ScalingService : IDisposable, IRequiredService
     private delegate void  PlaceMinion(Companion* character);
     private delegate float CalculateHeight(ModelContainer* character);
 
-    private readonly Task<Hook<SetupMount>> _setupMountHook;
-    private readonly Task<Hook<UpdateOrnament>> _updateOrnamentHook;
+    private readonly Task<Hook<SetupMount>>      _setupMountHook;
+    private readonly Task<Hook<UpdateOrnament>>  _updateOrnamentHook;
     private readonly Task<Hook<CalculateHeight>> _calculateHeightHook;
-    private readonly Task<Hook<PlaceMinion>> _placeMinionHook;
+    private readonly Task<Hook<PlaceMinion>>     _placeMinionHook;
 
     private void SetupMountDetour(MountContainer* container, short mountId, uint unk1, uint unk2, uint unk3, byte unk4)
     {
@@ -158,5 +165,32 @@ public sealed unsafe class ScalingService : IDisposable, IRequiredService
         character->DrawData.CustomizeData.BodyType = bodyType;
         character->DrawData.CustomizeData.Tribe    = clan;
         character->DrawData.CustomizeData.Height   = height;
+    }
+
+    private void OnEnableDraw(in Actor actor)
+    {
+        if (!actor.IsCharacter)
+            return;
+
+        var character = actor.AsCharacter;
+        if (!IsHumanBattleChocobo(character) || Math.Abs(character->GameObject.Scale - 1f) <= 0.0001f)
+            return;
+
+        character->GameObject.Scale = 1f;
+    }
+
+    private bool IsHumanBattleChocobo(Character* character)
+    {
+        if (character->ObjectKind is not ObjectKind.BattleNpc
+         || character->BattleNpcSubKind is not BattleNpcSubKind.Buddy)
+            return false;
+
+        var actor   = (Actor)character;
+        var modelId = character->ModelContainer.ModelCharaId;
+        if (actor.Model.IsHuman || modelId == 0 || (modelId > 0 && _humans.IsHuman((uint)modelId)))
+            return true;
+
+        var identifier = _actors.FromObject(actor, out _, true, false, true);
+        return _state.TryGetValue(identifier, out var state) && state.ModelData.IsHuman;
     }
 }

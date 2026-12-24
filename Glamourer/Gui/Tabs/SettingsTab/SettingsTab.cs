@@ -334,6 +334,8 @@ public sealed class SettingsTab(
             "保持高级染色窗口与主窗口吸附，取消勾选使其可自由移动。"u8,
             config.KeepAdvancedDyesAttached, v => config.KeepAdvancedDyesAttached = v);
 
+        Checkbox("显示坐骑替换面板"u8, "在主窗口中显示坐骑替换标签页。此选项只控制面板是否显示。"u8,
+            config.ShowMountReplacementPanel, v => config.ShowMountReplacementPanel = v);
         Checkbox("调试模式"u8, "显示调试选项卡，仅对调试和进阶用法有帮助。一般不建议使用。"u8,
             config.DebugMode,
             v => config.DebugMode = v);
