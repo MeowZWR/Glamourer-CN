@@ -1,6 +1,6 @@
 ﻿using Dalamud.Plugin.Services;
 using Luna;
-using Penumbra.GameData.Files.MaterialStructs;
+using Penumbra.GameData.Files.Materials;
 using Penumbra.String.Functions;
 using SharpGen.Runtime;
 using Vortice.Direct3D11;

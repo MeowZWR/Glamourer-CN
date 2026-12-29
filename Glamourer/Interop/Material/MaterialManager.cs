@@ -7,7 +7,7 @@ using Glamourer.State;
 using Luna;
 using Penumbra.GameData.Actors;
 using Penumbra.GameData.Enums;
-using Penumbra.GameData.Files.MaterialStructs;
+using Penumbra.GameData.Files.Materials;
 using Penumbra.GameData.Interop;
 using Penumbra.GameData.Structs;
 
