@@ -58,10 +58,11 @@ public sealed class SettingsTab(
                 config.EnableAutoDesigns = v;
                 autoDesignApplier.OnEnableAutoDesignsChanged(v);
             });
-        Im.Cursor.Y += Im.Style.FrameHeightWithSpacing * 4;
+        Im.Cursor.Y += Im.Style.FrameHeightWithSpacing * 3;
 
         using (Im.Child.Begin("SettingsChild"u8))
         {
+            CommunityResources.Draw(Glamourer.Messager);
             DrawBehaviorSettings();
             DrawDesignDefaultSettings();
             DrawInterfaceSettings();

@@ -93,19 +93,16 @@ public sealed class MainWindow : Window, IDisposable
         var width = new Vector2(Im.Font.CalculateSize(SupportInfoButtonText).X + Im.Style.FramePadding.X * 2, 0);
         var xPos  = Im.Window.Width - width.X;
         Im.Cursor.Position = new Vector2(xPos, 0);
-        SupportButton.DiscordSplit(Glamourer.Messager, width);
+        SupportButton.ReniGuide(Glamourer.Messager, width.X);
 
         Im.Cursor.Position = new Vector2(xPos, Im.Style.FrameHeightWithSpacing);
         DrawSupportButton(glamourer);
 
         Im.Cursor.Position = new Vector2(xPos, 2 * Im.Style.FrameHeightWithSpacing);
-        SupportButton.ReniGuide(Glamourer.Messager, width.X);
-
-        Im.Cursor.Position = new Vector2(xPos, 3 * Im.Style.FrameHeightWithSpacing);
         if (Im.Button("显示更新日志"u8, new Vector2(width.X, 0)))
             changelog.ForceOpen = true;
 
-        Im.Cursor.Position = new Vector2(xPos, 4 * Im.Style.FrameHeightWithSpacing);
+        Im.Cursor.Position = new Vector2(xPos, 3 * Im.Style.FrameHeightWithSpacing);
         SupportButton.KoFiPatreon(Glamourer.Messager, width);
     }
 
